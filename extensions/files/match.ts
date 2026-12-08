@@ -1,3 +1,6 @@
+/** Largest dropped file accepted before base64 encoding: fits the 12 MiB action request limit. */
+export const maxDroppedFileBytes = 8 * 1024 * 1024
+
 export type FileTrigger = { start: number; end: number; query: string }
 
 /** An `@query` token at the cursor, beginning the input or following whitespace. */

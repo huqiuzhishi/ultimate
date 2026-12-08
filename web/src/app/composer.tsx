@@ -3,6 +3,7 @@ import { cn } from 'cn'
 import { CornerDownRightIcon, ListPlusIcon, LoaderCircleIcon, XIcon } from 'lucide-react'
 import { createContext, useContext, useEffect, useState, useSyncExternalStore } from 'react'
 import { ImagePreviews, useImagePaste } from '@/components/image-paste'
+import type { PastedImage } from '@/components/image-paste'
 import type { KeyboardEvent, ReactNode } from 'react'
 import {
   PromptInput,
@@ -25,6 +26,7 @@ import {
 } from '../sdk/hooks.ts'
 import { isMac } from '../sdk/keys.ts'
 import { touchKeyboard } from '../sdk/viewport.ts'
+import { maxImages } from '../../../shared/protocol.ts'
 import type { ModelsResponse } from '../../../shared/protocol.ts'
 import { ExtensionBoundary, Slot } from './boundary.tsx'
 import { composerRenderers, inboxRenderer } from '../sdk/registry.ts'
@@ -234,6 +236,22 @@ export function insertIntoComposer(id: number, text: string) {
   if (draft.key) localStorage.setItem(draft.key, next)
   // The cursor follows the inserted text once React has rendered the new value.
   requestAnimationFrame(() => editor?.setSelectionRange(cursor, cursor))
+}
+
+/** Attach up to `maxImages` images to conversation `id`'s draft; returns how many were attached. */
+export function attachImagesToComposer(id: number, added: readonly PastedImage[]): number {
+  if (added.length === 0) return 0
+  const draft = getDraft(id)
+  const current = draft.get().images
+  const room = Math.max(0, maxImages - current.length)
+  const accepted = added.slice(0, room)
+  if (accepted.length > 0)
+    draft.set({
+      images: [...current, ...accepted],
+      error: undefined,
+      revision: draft.get().revision + 1,
+    })
+  return accepted.length
 }
 
 function clearDraft(

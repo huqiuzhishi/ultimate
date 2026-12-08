@@ -1,7 +1,8 @@
+import { readFile, rm } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
 import type { ActionContext } from '../server/actions.ts'
-import { fileTrigger, matchingFiles } from '../extensions/files/match.ts'
-import files, { actions } from '../extensions/files/server.ts'
+import { fileTrigger, matchingFiles, maxDroppedFileBytes } from '../extensions/files/match.ts'
+import files, { actions, sanitizeDroppedFileName } from '../extensions/files/server.ts'
 
 describe('file autocomplete', () => {
   it('loads its server facet under the files folder name', () => {
@@ -50,5 +51,25 @@ describe('file autocomplete', () => {
       'git',
       expect.arrayContaining(['ls-files', '--exclude-standard']),
     )
+  })
+
+  it('sanitizes dropped filenames and saves uploaded files locally', async () => {
+    expect(sanitizeDroppedFileName('../../my report (1).pdf')).toBe('my-report-1-.pdf')
+    expect(sanitizeDroppedFileName('...hidden')).toBe('hidden')
+    expect(sanitizeDroppedFileName('   ')).toBe('file')
+
+    const payload = Buffer.from('hello dropped file').toString('base64')
+    const { path } = await actions.upload({ name: 'notes.txt', data: payload }, {} as ActionContext)
+    try {
+      expect(path).toMatch(/ultimate-dropped-files\/[a-f0-9]{8}-notes\.txt$/)
+      await expect(readFile(path, 'utf8')).resolves.toBe('hello dropped file')
+    } finally {
+      await rm(path, { force: true })
+    }
+
+    const oversized = Buffer.alloc(maxDroppedFileBytes + 1).toString('base64')
+    await expect(
+      actions.upload({ name: 'big.bin', data: oversized }, {} as ActionContext),
+    ).rejects.toThrow(/exceeds 8 MiB limit/)
   })
 })
