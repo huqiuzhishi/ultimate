@@ -219,10 +219,30 @@ function TerminalDrawer({
         connect()
       }
     }
+    const copyToClipboard = (text: string) => {
+      if (!text) return
+      void navigator.clipboard?.writeText(text).catch(() => {
+        // Clipboard writes can fail if the browser denies permission or loses focus; never disrupt the shell.
+      })
+    }
     const input = terminal.onData(
       (data) => socket?.readyState === WebSocket.OPEN && socket.send(data),
     )
     const resize = terminal.onResize(({ cols, rows }) => control({ resize: [cols, rows] }))
+    const selection = terminal.onSelectionChange(() => copyToClipboard(terminal.getSelection()))
+    const osc52 = terminal.parser.registerOscHandler(52, (data) => {
+      const separator = data.indexOf(';')
+      if (separator === -1) return false
+      const payload = data.slice(separator + 1)
+      if (!payload || payload === '?') return true
+      try {
+        const bytes = Uint8Array.from(atob(payload), (char) => char.charCodeAt(0))
+        copyToClipboard(new TextDecoder().decode(bytes))
+      } catch {
+        // Ignore malformed OSC 52 base64 payloads from terminal output.
+      }
+      return true
+    })
     const observer = new ResizeObserver(() => fit.fit())
     observer.observe(element)
     const theme = new MutationObserver(() => {
@@ -256,6 +276,8 @@ function TerminalDrawer({
       theme.disconnect()
       input.dispose()
       resize.dispose()
+      selection.dispose()
+      osc52.dispose()
       socket?.close()
       terminal.dispose()
     }

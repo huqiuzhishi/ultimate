@@ -53,7 +53,31 @@ describe('terminal', () => {
     expect(sessionName('/home/project-a', 7)).toBe(sessionName('/home/project-a', 7))
     expect(sessionName('/home/project-a', 7)).not.toBe(sessionName('/home/project-b', 7))
     expect(sessionName('/home/project-a', 7)).not.toBe(sessionName('/home/project-a', 8))
-    expect(tmuxArgs('ultimate-test', 'test-7', "/tmp/it's here", '/bin/zsh')).toEqual([
+    expect(tmuxArgs('ultimate-test', 'test-7', "/tmp/it's here", '/bin/zsh', 'darwin')).toEqual([
+      '-L',
+      'ultimate-test',
+      '-f',
+      '/dev/null',
+      'new-session',
+      '-A',
+      '-s',
+      'test-7',
+      '-c',
+      "/tmp/it's here",
+      '/bin/zsh',
+      '-l',
+      ';',
+      'set-option',
+      '-g',
+      'status',
+      'off',
+      ';',
+      'set-option',
+      '-s',
+      'copy-command',
+      'pbcopy',
+    ])
+    expect(tmuxArgs('ultimate-test', 'test-7', "/tmp/it's here", '/bin/zsh', 'linux')).toEqual([
       '-L',
       'ultimate-test',
       '-f',

@@ -52,6 +52,7 @@ export function tmuxArgs(
   name: string,
   cwd: string,
   shell = process.env.SHELL || '/bin/zsh',
+  platform: NodeJS.Platform = process.platform,
 ) {
   return [
     '-L',
@@ -71,6 +72,7 @@ export function tmuxArgs(
     '-g',
     'status',
     'off',
+    ...(platform === 'darwin' ? [';', 'set-option', '-s', 'copy-command', 'pbcopy'] : []),
   ]
 }
 
