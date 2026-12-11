@@ -4,6 +4,7 @@ import type { JsonValue } from '@earendil-works/chord'
 import { BACKGROUND_CONTEXT as context, withAbortSignal } from '@earendil-works/chord/context'
 import { Type } from '@earendil-works/pi-ai'
 import {
+  AgentDoc,
   configure,
   defineExtension,
   defineTool,
@@ -94,7 +95,8 @@ export const actions = {
       if (!workspace || workspace.state !== 'ready') return null
       ;({ path, branch, target } = workspace)
     } else if (checkout === 'main') {
-      path = host.projectRoot
+      const agentCwd = (await host.harness().snapshot(AgentDoc, id, context))?.cwd
+      path = workspace?.source ?? agentCwd ?? host.projectRoot
       branch = await git(path, 'symbolic-ref', '--short', 'HEAD').catch(() => 'main checkout')
       target = branch
     } else {

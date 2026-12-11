@@ -239,21 +239,34 @@ async function recentLandings(tx: Tx, root: ConversationId, limit: number) {
 
 /**
  * The model text a branch from `root` starts from instead of its tally, read inside `tx` before its first table
- * write; undefined while the root has no memories. `tip` is the root's newest entry.
+ * write; undefined while neither the root nor the shared orchestrator root (#1) has memories. `tip` is the root's
+ * newest entry.
  */
 export async function memoryBrief(tx: Tx, root: ConversationId) {
   const { memories } = await tx.doc(Memory, root)
-  if (!Object.keys(memories).length) return undefined
+  const shared =
+    root === ROOT_CONVERSATION_ID ? {} : (await tx.doc(Memory, ROOT_CONVERSATION_ID)).memories
+  const hasOwn = Object.keys(memories).length > 0
+  const hasShared = Object.keys(shared).length > 0
+  if (!hasOwn && !hasShared) return undefined
   const tip = (await tx.scanEntries({ conversationId: root }, 1)).items[0]?.id as number | undefined
   const landings = await recentLandings(tx, root, 10)
-  const text = [
-    `<project_memory root="#${root}">`,
-    ...memoryIndex(memories),
-    '</project_memory>',
-    ...(landings.length ? ['Recent landings (newest first):', ...landings] : []),
-    `The full project context (every branch, abstract and landing) is root #${root}: read it with codemode \`ultimate.entries(${root})\` or \`ultimate.search(text)\`; read a memory with \`memory {read: slug}\`; \`git log\` has the commits.`,
-  ].join('\n')
-  return { text, tip }
+  const blocks: string[] = []
+  if (hasShared)
+    blocks.push(
+      `<orchestrator_memory root="#${ROOT_CONVERSATION_ID}">`,
+      ...memoryIndex(shared),
+      '</orchestrator_memory>',
+    )
+  if (hasOwn)
+    blocks.push(`<project_memory root="#${root}">`, ...memoryIndex(memories), '</project_memory>')
+  if (landings.length) blocks.push('Recent landings (newest first):', ...landings)
+  blocks.push(
+    hasShared
+      ? `The full repo context (every branch, abstract and landing) is root #${root} (shared orchestrator memory lives in #${ROOT_CONVERSATION_ID}): read it with codemode \`ultimate.entries(${root})\` or \`ultimate.search(text)\`; read a memory from either root with \`memory {read: slug}\`; \`git log\` has the commits.`
+      : `The full project context (every branch, abstract and landing) is root #${root}: read it with codemode \`ultimate.entries(${root})\` or \`ultimate.search(text)\`; read a memory with \`memory {read: slug}\`; \`git log\` has the commits.`,
+  )
+  return { text: blocks.join('\n'), tip }
 }
 
 export const MEMORIZE_SYSTEM = `You keep a software project's memory: durable decisions, facts and lessons that a future branch of work needs before it starts. You read one landing (merged work) and the current memory, and answer only JSON: {"ops":[...]} with these op shapes:

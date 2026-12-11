@@ -17,6 +17,7 @@ import {
 import type { EntryRecord, ToolCallView } from '@/sdk'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { FirstRun, GitCard, ProjectCard, Recommended } from './pages.tsx'
+import { ReposAction } from '../lineage/ui.tsx'
 import { IsolationAction } from '../workspaces/ui.tsx'
 import { StartComposer } from './survey.tsx'
 import { ExtensionsPanel } from './panel.tsx'
@@ -48,6 +49,7 @@ async function askUltimate(card: 'project' | 'git') {
 
 function Onboarding() {
   const status = useAction(StatusAction)
+  const repos = useAction(ReposAction, null, { onError: () => {} })
   const ui = useUltimate()
   const [finished, setFinished] = useState(false)
   // Existing panel/start-page entry points now ask @ultimate too; no setup dialogs remain.
@@ -72,7 +74,7 @@ function Onboarding() {
         open={again || (!navigator.webdriver && status.data?.firstRun === true && !finished)}
         onClosed={() => ui.focusComposer()}
         onDone={async (skipped) => {
-          if (!skipped) {
+          if (!skipped && !repos.data?.multiRepo) {
             const { id } = await api.action(StartAction, {})
             ui.switchConversation(id)
             ui.showSurface('agent')
@@ -139,7 +141,10 @@ function Undecided() {
 }
 function NoGit() {
   const reason = useIsolation()?.reason
-  return reason ? <SetupLink card="git">set up git</SetupLink> : null
+  const repos = useAction(ReposAction, null, { onError: () => {} })
+  return reason && repos.data !== undefined && !repos.data.multiRepo ? (
+    <SetupLink card="git">set up git</SetupLink>
+  ) : null
 }
 
 type Choice = { card: string; summary: string; toolCallId: string }

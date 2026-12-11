@@ -6,8 +6,8 @@ import { actionRef, docRef } from '../../shared/extension-api.ts'
 import { defineEvent } from '../../shared/events.ts'
 import type { RootEvent } from './types.ts'
 
-/** `{ roots }` on conversation 1: the project's roots, each the top of one conversation tree. */
-export const RootsDoc = docRef<{ roots: number[] }>('lineage.roots')
+/** `{ roots, repos? }` on conversation 1: the project's roots, each the top of one conversation tree. */
+export const RootsDoc = docRef<{ roots: number[]; repos?: Record<string, number> }>('lineage.roots')
 /**
  * A root's tally bookkeeping on the root itself: `tokens`, the estimated size of its model-visible context,
  * `briefTokens`, that of the memory brief a branch starts from (absent while it has no memories), and `since`, the
@@ -50,6 +50,31 @@ export const CompactAction = actionRef<{ id: number; instructions?: string }, { 
   'lineage',
   'compact',
 )
+
+/** One child Git repository discovered under a non-Git project root. */
+export type RepoInfo = { name: string; path: string; root?: number }
+
+/** `null` → `{ multiRepo, repos }`: child Git repositories when `projectRoot` is not a Git repository. */
+export const ReposAction = actionRef<null, { multiRepo: boolean; repos: RepoInfo[] }>(
+  'lineage',
+  'repos',
+)
+
+/**
+ * Start a coordinator session directly from the UI (in a child repo when `repo` is given, else in the project checkout).
+ * User-only.
+ */
+export const StartSessionAction = actionRef<
+  {
+    repo?: string
+    prompt?: string
+    title?: string
+    isolated?: boolean
+    model?: string
+    thinkingLevel?: string
+  },
+  { id: number; root: number }
+>('lineage', 'startSession')
 
 /**
  * A file the set-aside path touched (a commit or an edit or write after the entry) as it is in the checkout now: lines

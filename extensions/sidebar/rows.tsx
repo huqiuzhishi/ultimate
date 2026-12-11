@@ -371,6 +371,7 @@ export function saveTitle(id: number, value: string) {
 export function StandingRow({
   conversation,
   name,
+  subtitle,
   shown,
   presence,
   onOpen,
@@ -380,6 +381,8 @@ export function StandingRow({
   conversation?: ConversationSummary
   /** The agent's name without `@`: `ultimate`, `lander`, `sync`, … */
   name: string
+  /** Optional repo tag for multi-repo landers. */
+  subtitle?: string
   shown: boolean
   presence: Presence
   onOpen: () => void
@@ -414,6 +417,11 @@ export function StandingRow({
               </span>
             )}
             <span className="shrink-0 font-mono text-[10px] text-muted-foreground/70">@{name}</span>
+            {subtitle && (
+              <span className="truncate font-mono text-[10px] text-muted-foreground">
+                · {subtitle}
+              </span>
+            )}
           </span>
           <span className="flex w-full min-w-0 items-center gap-2 pr-5 font-mono text-[10px] leading-4 text-muted-foreground">
             {children}

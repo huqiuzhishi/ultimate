@@ -4,6 +4,7 @@ import { configure, defineTool, ROOT_CONVERSATION_ID } from '@earendil-works/pi-
 import type { ConversationId } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { definitionAgent, discoverAgents } from '../../lib/agents.ts'
+import { discoverChildRepos, resolveChildRepo } from '../../lib/repos.ts'
 import { LineageApi, Roots } from '../lineage/api.ts'
 import { actingAs } from '../../lib/acting-as.ts'
 import { imagesParameter } from './images.ts'
@@ -15,10 +16,11 @@ export const branchTool = (host: ExtensionHost) =>
     name: 'branch',
     deferred: true,
     description:
-      "Start a lineage branch. Its answer returns to you as a reply. Give it a title: one short line naming the work (at most 60 characters), shown in the sidebar and the tally until its summary renames it; without one, the prompt's first 80 characters name it.",
+      "Start a lineage branch. Its answer returns to you as a reply. Give it a title: one short line naming the work (at most 60 characters), shown in the sidebar and the tally until its summary renames it; without one, the prompt's first 80 characters name it. In a multi-repo workspace, pass `repo` (a child repository name) to target that repository and its per-repo root.",
     parameters: Type.Object({
       prompt: Type.String({ minLength: 1 }),
       title: Type.Optional(Type.String({ minLength: 1, maxLength: 60 })),
+      repo: Type.Optional(Type.String({ minLength: 1 })),
       root: Type.Optional(Type.Number()),
       isolated: Type.Optional(Type.Boolean()),
       images: Type.Optional(imagesParameter),
@@ -30,15 +32,38 @@ export const branchTool = (host: ExtensionHost) =>
       let id = await api.memo<number>('branch-id', ctx)
       if (id === undefined) {
         const lineage = host.need(LineageApi)
-        const roots = (await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, ctx))?.roots ?? []
-        const root =
-          input.root ??
-          (await lineage.rootOf(api.conversationId, ctx)) ??
-          (roots.length === 1 ? roots[0] : undefined)
-        if (root === undefined || !roots.includes(root))
-          throw new Error(
-            `Choose a root. Roots: ${roots.map((candidate) => `#${candidate}`).join(', ') || '(none)'}`,
-          )
+        let root: number | undefined
+        let cwd: string | undefined
+        if (input.repo !== undefined) {
+          const repo = await resolveChildRepo(host.projectRoot, input.repo)
+          root = await lineage.ensureRepoRoot(repo, ctx)
+          cwd = repo.path
+        } else {
+          const rootsDoc = await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, ctx)
+          const roots = rootsDoc?.roots ?? []
+          root =
+            input.root ??
+            (await lineage.rootOf(api.conversationId, ctx)) ??
+            (roots.length === 1 ? roots[0] : undefined)
+          if (root === undefined || !roots.includes(root)) {
+            const childRepos = await discoverChildRepos(host.projectRoot)
+            if (childRepos.length > 0)
+              throw new Error(
+                `Pass \`repo\` to choose a child repository. Available: ${childRepos.map((candidate) => candidate.name).join(', ')}`,
+              )
+            throw new Error(
+              `Choose a root. Roots: ${roots.map((candidate) => `#${candidate}`).join(', ') || '(none)'}`,
+            )
+          }
+          // When starting from the shared orchestrator root (#1) in a multi-repo workspace, require `repo`.
+          if (root === ROOT_CONVERSATION_ID) {
+            const childRepos = await discoverChildRepos(host.projectRoot)
+            if (childRepos.length > 0)
+              throw new Error(
+                `Pass \`repo\` to choose a child repository. Available: ${childRepos.map((candidate) => candidate.name).join(', ')}`,
+              )
+          }
+        }
         const { definitions } = await discoverAgents(
           host.ultimateRoot,
           host.projectRoot,
@@ -52,6 +77,7 @@ export const branchTool = (host: ExtensionHost) =>
         const rootAgent = await (await host
           .harness()
           .conversation(root as ConversationId, ctx))!.agent(ctx)
+        const targetCwd = cwd ?? rootAgent.cwd ?? host.projectRoot
         const { model, thinkingLevel, modelTools } = definitionAgent(
           coordinator,
           rootAgent,
@@ -60,6 +86,7 @@ export const branchTool = (host: ExtensionHost) =>
         const branch = await lineage.branch(
           {
             from: root,
+            cwd: targetCwd,
             prompt: input.prompt,
             ...(input.title ? { title: input.title } : {}),
             isolated: input.isolated ?? true,

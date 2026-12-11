@@ -1,4 +1,5 @@
 import { defineWebExtension } from '@/sdk'
+import { openNewSession } from './new-session.tsx'
 import { Conversations, Seen } from './sidebar.tsx'
 import { UltimateButton, UltimateWordmark } from './ultimate.tsx'
 
@@ -10,4 +11,11 @@ export default defineWebExtension({
     'titlebar.left': [{ component: UltimateButton, order: 100 }],
     overlay: [Seen],
   },
+  commands: [
+    {
+      id: 'session.new',
+      title: 'New session…',
+      run: () => openNewSession(),
+    },
+  ],
 })

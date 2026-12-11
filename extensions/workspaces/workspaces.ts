@@ -3,6 +3,7 @@ import { lstat, mkdir, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@earendil-works/chord'
 import {
+  AgentDoc,
   configure,
   defineDoc,
   defineTask,
@@ -14,6 +15,7 @@ import type { ConversationId, Cursor, TaskId, Tx } from '@earendil-works/pi-dura
 import { exec } from '../../lib/exec.ts'
 import { fetchOrigin } from '../../lib/fast-forward.ts'
 import { git, isolatable } from '../../lib/git.ts'
+import { repoNameOf } from '../../lib/repos.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { ConversationsApi } from '../conversations/api.ts'
 import { WorkspacesDoc } from './refs.ts'
@@ -210,16 +212,18 @@ export function workspaces(host: Host) {
     /** `landerPath()` of `source`, resolved before the transaction. */
     path: string,
   ) {
+    const repoLabel = repoNameOf(host.projectRoot, source)
+    const title = repoLabel ? `@lander · ${repoLabel}` : '@lander'
     const known = index.landerConversations[source] as ConversationId | undefined
     if (known !== undefined && (await tx.conversation(known))) {
-      ;(await tx.doc(host.metadata, known)).title = '@lander'
+      ;(await tx.doc(host.metadata, known)).title = title
       await host.need(ConversationsApi).setStanding(tx, known, true)
       return known
     }
     const lander = (await tx.createConversation({ ownership: { kind: 'ownerless' } })).id
     await configure(tx, lander, { cwd: path })
     Object.assign(await tx.doc(host.metadata, lander), {
-      title: '@lander',
+      title,
       label: 'lander',
     })
     await host.need(ConversationsApi).setStanding(tx, lander, true)
@@ -298,9 +302,12 @@ export function workspaces(host: Host) {
         throw new Error('Conversation has no ready workspace')
       ;({ path, source, target, branch } = workspace)
     } else if (checkout === 'main') {
-      const main = await isolatable(host.projectRoot)
+      const workspace = await get(id, context)
+      const agentCwd = (await host.harness().snapshot(AgentDoc, id, context))?.cwd
+      const candidate = workspace?.source ?? agentCwd ?? host.projectRoot
+      const main = await isolatable(candidate)
       if ('reason' in main) throw new Error(main.reason)
-      path = host.projectRoot
+      path = main.source
       ;({ source, target } = main)
       branch = target
     } else {

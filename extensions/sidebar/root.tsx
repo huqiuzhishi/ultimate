@@ -100,6 +100,8 @@ type FlightProps = {
   working: boolean
   /** A pause parked its run. */
   parked?: boolean
+  /** Child repository name when running in multi-repo mode. */
+  repo?: string
   shown: boolean
   now: number
   work?: Work
@@ -144,6 +146,7 @@ function PhasedFlightRow({
   conversation,
   working,
   parked,
+  repo,
   shown,
   now,
   work,
@@ -218,6 +221,11 @@ function PhasedFlightRow({
             </span>
           </span>
           <span className="flex w-full min-w-0 items-center gap-1.5 pl-3 font-mono text-[10px] leading-4 text-muted-foreground">
+            {repo && (
+              <span className="max-w-28 shrink-0 truncate rounded bg-muted px-1 text-[9.5px] text-foreground/75">
+                {repo}
+              </span>
+            )}
             {feature && <FeatureTag feature={feature} />}
             <span className={cn('shrink-0', tones[state.tone])}>{state.label}</span>
             {latest > 0 && (
@@ -298,6 +306,7 @@ export type Flight = {
   conversation: ConversationSummary
   working: boolean
   parked?: boolean
+  repo?: string
   subagents?: ReactNode
 }
 
@@ -341,6 +350,7 @@ export function InFlight({
             now={now}
             onConclude={(conclude) => onConclude(flight.conversation.id, conclude)}
             parked={flight.parked}
+            repo={flight.repo}
             shown={flight.conversation.id === shownId}
             work={work.get(flight.conversation.id)}
             working={flight.working}
@@ -437,10 +447,12 @@ const kinds = [
  */
 export function MemoryRow({
   conversation,
+  label,
   shown,
   working,
 }: {
   conversation: ConversationSummary
+  label?: string
   shown: boolean
   working?: 'self' | 'subagents'
 }) {
@@ -471,7 +483,7 @@ export function MemoryRow({
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-baseline gap-1.5">
             <span className="truncate text-[13px] leading-5 font-semibold text-foreground">
-              Memory
+              {label ?? 'Memory'}
             </span>
             {tokens !== undefined && (
               <span

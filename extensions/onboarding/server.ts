@@ -14,6 +14,7 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { Conversation, ConversationId } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { isolatable } from '../../lib/git.ts'
+import { discoverChildRepos } from '../../lib/repos.ts'
 import { writeJson } from '../../lib/json-file.ts'
 import { updateSettings, userSettingsPath } from '../../lib/settings.ts'
 import type { JsonObject } from '@earendil-works/pi-durable'
@@ -211,12 +212,13 @@ export const actions: Record<string, ExtensionAction> = {
     if ((await lineage.rootOf(root, context)) !== root) throw new Error('Expected a project root')
     const id = await host.need(SubagentsApi).standing('ultimate', context)
     const project = await host.projectSetup()
-    const checkout = await isolatable(host.projectRoot)
+    const childRepos = await discoverChildRepos(host.projectRoot)
+    const checkout = childRepos.length > 0 ? undefined : await isolatable(host.projectRoot)
     const facts = {
       project: { name: basename(host.projectRoot), path: host.projectRoot },
       firstRun: !existsSync(marker(host.userHome)),
       projectUndecided: project.config && project.decision === null,
-      ...('reason' in checkout ? { gitReason: checkout.reason } : {}),
+      ...(checkout && 'reason' in checkout ? { gitReason: checkout.reason } : {}),
       root,
       rootEmpty: await harness.commit(
         async (tx) =>
@@ -236,7 +238,7 @@ export const actions: Record<string, ExtensionAction> = {
           `Path: ${facts.project.path}`,
           `First run: ${facts.firstRun}`,
           `Project setup undecided: ${facts.projectUndecided}`,
-          `Git isolation: ${facts.gitReason ?? 'ready'}`,
+          `Git isolation: ${childRepos.length > 0 ? `multi-repo workspace (${childRepos.length} child repositories; do not run git init on ${facts.project.path})` : (facts.gitReason ?? 'ready')}`,
           `Root: ${root}; empty: ${facts.rootEmpty}`,
           ...(instructions === undefined ? [] : [`User instructions:\n${instructions}`]),
         ].join('\n'),
@@ -536,6 +538,10 @@ export default function onboarding(host: ExtensionHost) {
               !project.config
                 ? 'This project has no .ultimate/ setup'
                 : 'Project setup is already decided',
+            )
+          if (card === 'git' && (await discoverChildRepos(host.projectRoot)).length > 0)
+            throw new Error(
+              'This folder is a multi-repo workspace; do not initialize Git on the umbrella folder',
             )
           const checkout = card === 'git' ? await isolatable(host.projectRoot) : undefined
           if (checkout && !('reason' in checkout))

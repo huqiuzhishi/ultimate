@@ -10,7 +10,7 @@ import type { MemoryItem } from './refs.ts'
 import type { BranchInput, leaveNote, rootOf, startBranch } from './server.ts'
 
 /** The project's roots, each the top of one conversation tree; a fresh project's first conversation is its first. */
-export const Roots = defineDoc<{ roots: number[] }>({
+export const Roots = defineDoc<{ roots: number[]; repos?: Record<string, number> }>({
   kind: RootsDoc.kind,
   checkpointWhen: () => false,
   version: 1,
@@ -39,6 +39,8 @@ export const Branch = defineDoc<{ branch?: BranchState }>({
 export type LineageService = {
   /** Start a branch from conversation `input.from` with its prompt as first input; returns the new conversation id. */
   branch: (input: BranchInput, ctx: Context) => ReturnType<typeof startBranch>
+  /** Ensure a dedicated root conversation exists for child repository `repo` and return its id. */
+  ensureRepoRoot: (repo: { name: string; path: string }, ctx: Context) => Promise<number>
   /** The root of the tree conversation `id` belongs to, or undefined outside any tree. */
   rootOf: (id: number, ctx: Context) => ReturnType<typeof rootOf>
   /** Leave `text` in conversation `to` (or the root of the source's tree) for its next turn, without waking it. */

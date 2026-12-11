@@ -1,11 +1,12 @@
 import type { Context } from '@earendil-works/chord'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import { defineEntry, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
+import { AgentDoc, defineEntry, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import type { ConversationId } from '@earendil-works/pi-durable'
 import { implementAction } from '../../lib/actions.ts'
 import { formatAgo } from '../../lib/ago.ts'
 import { UserInputEvent } from '../../shared/events.ts'
 import { git, isolatable } from '../../lib/git.ts'
+import { repoNameOf } from '../../lib/repos.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { SubagentsApi } from '../subagents/api.ts'
 import { SubmissionLanded, WorkspacesApi } from '../workspaces/api.ts'
@@ -21,14 +22,19 @@ export const ReviewCommentsEntry = defineEntry<ReviewComments>('review.comments'
 const index = (host: ExtensionHost, ctx: Context) =>
   host.harness().snapshot(host.need(WorkspacesApi).doc, ROOT_CONVERSATION_ID, ctx)
 
-/** Conversation `id`'s ready checkout, or the project checkout when no conversation was requested. */
+/** Conversation `id`'s ready checkout, or its repo checkout / project checkout when no worktree is active. */
 async function reviewCheckout(host: ExtensionHost, id: unknown) {
   if (id === undefined) return { path: host.projectRoot }
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1)
     throw new Error('conversation must be a conversation id')
   const workspace = (await index(host, context))?.items[String(id)]
-  if (workspace?.state !== 'ready') throw new Error(`Workspace #${id} is not ready`)
-  return { path: workspace.path, target: workspace.target }
+  if (workspace?.state === 'ready') return { path: workspace.path, target: workspace.target }
+  const agentCwd = (await host.harness().snapshot(AgentDoc, id as ConversationId, context))?.cwd
+  if (agentCwd && agentCwd !== host.projectRoot) {
+    const checkout = await isolatable(agentCwd)
+    if (!('reason' in checkout)) return { path: checkout.source, target: checkout.target }
+  }
+  throw new Error(`Workspace #${id} is not ready`)
 }
 
 /** The branch `branch` lands on: its worktree's target, else the project checkout's branch. */
@@ -46,6 +52,7 @@ const ago = (seconds: number) => formatAgo(seconds * 1000)
 
 async function ranges(host: ExtensionHost): Promise<ReviewRange[]> {
   const cwd = host.projectRoot
+  const rootIsolatable = !('reason' in (await isolatable(cwd)))
   const items = Object.entries((await index(host, context))?.items ?? {})
   const titles = new Map(host.conversations().map((item) => [item.id, item.title]))
   const [branches, commits, landings] = await Promise.all([
@@ -60,11 +67,12 @@ async function ranges(host: ExtensionHost): Promise<ReviewRange[]> {
             git(item.path, 'merge-base', targetSha, head),
             git(item.path, 'show', '-s', '--format=%ct', head),
           ])
+          const repoLabel = repoNameOf(host.projectRoot, item.source)
           const branch: ReviewRange = {
             spec: `${base}...${head}`,
             group: 'Branches',
             label: titles.get(id) ?? `#${id}`,
-            detail: `#${id} · ${head.slice(0, 7)} · ${ago(Number(at))}`,
+            detail: `${repoLabel ? `${repoLabel} · ` : ''}#${id} · ${head.slice(0, 7)} · ${ago(Number(at))}`,
             conversation: id,
             workspace: id,
           }
@@ -94,14 +102,18 @@ async function ranges(host: ExtensionHost): Promise<ReviewRange[]> {
           ]
         }),
     ),
-    git(cwd, 'log', '-n', '15', '--format=%H%x09%ct%x09%s').catch(
-      // No commit yet: nothing to list.
-      () => '',
-    ),
+    rootIsolatable
+      ? git(cwd, 'log', '-n', '15', '--format=%H%x09%ct%x09%s').catch(
+          // No commit yet: nothing to list.
+          () => '',
+        )
+      : Promise.resolve(''),
     host.eventLog.recent({ events: [SubmissionLanded], limit: 10 }),
   ])
   const list: ReviewRange[] = [
-    { spec: 'uncommitted', group: 'Working tree', label: 'Uncommitted changes' },
+    ...(rootIsolatable
+      ? [{ spec: 'uncommitted', group: 'Working tree' as const, label: 'Uncommitted changes' }]
+      : []),
     ...branches.flat(),
   ]
   for (const { data, at } of landings)
@@ -146,6 +158,8 @@ async function recipient(host: ExtensionHost, spec: string): Promise<number> {
     const range = /^[^.]+\.\.\.([^.]+)$/.exec(spec)
     if (range) {
       const landings = await host.eventLog.recent({ events: [SubmissionLanded], limit: 200 })
+      const direct = landings.find(({ data }) => data.sha.startsWith(range[1]))
+      if (direct) return direct.data.conversationId
       const sha = await git(
         host.projectRoot,
         'rev-parse',

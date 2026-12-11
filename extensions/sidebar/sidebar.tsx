@@ -43,7 +43,8 @@ import {
 import { GitTree, InFlight, inFlight, MemoryRow, stillOpen } from './root.tsx'
 import type { Flight } from './root.tsx'
 import { Landed, useLandings } from './landed.tsx'
-import { useRoots } from '../lineage/ui.tsx'
+import { useRepoRoots, useRoots } from '../lineage/ui.tsx'
+import { NewSessionButton, NewSessionDialog, useNewSession } from './new-session.tsx'
 import { StandingDoc, talkToUltimate } from '../subagents/ui.tsx'
 import type { KeptWork } from '../conversations/types.ts'
 import { LanderState } from './lander.tsx'
@@ -162,6 +163,26 @@ function Tree({
   const shownTop = topOf(shownId, conversations)
   const hiddenIds = hiddenConversationIds(conversations, concludedIds)
   const roots = new Set(useRoots())
+  const repoRoots = useRepoRoots() ?? {}
+  const repoByRoot = new Map(Object.entries(repoRoots).map(([repo, id]) => [id, repo]))
+  const newSession = useNewSession()
+  const [repoFilter, setRepoFilter] = useState<string | null>(null)
+  const projectRoot = useSystem()?.project.root
+  const repoOfSource = (source: string | undefined) => {
+    if (!source || !projectRoot || !source.startsWith(`${projectRoot}/`)) return undefined
+    return source.slice(projectRoot.length + 1).split('/')[0] || undefined
+  }
+  const repoOfConversation = (conversation: ConversationSummary): string | undefined => {
+    const bySource = repoOfSource(conversation.workspace?.source)
+    if (bySource) return bySource
+    let parent = conversation.branchOf?.conversationId
+    while (parent !== undefined) {
+      const found = repoByRoot.get(parent)
+      if (found) return found
+      parent = conversations.find((candidate) => candidate.id === parent)?.branchOf?.conversationId
+    }
+    return undefined
+  }
   const summary =
     shownTop && !pinned(shownTop) && !roots.has(shownTop.id) && !hiddenIds.has(shownTop.id)
       ? overview[shownTop.id]
@@ -286,11 +307,18 @@ function Tree({
       : waiting > 0
         ? 'waits'
         : 'idle'
+    const landerSource = lander
+      ? Object.entries(workspaceIndex.landerConversations).find(
+          ([, landerId]) => landerId === conversation.id,
+        )?.[0]
+      : undefined
+    const landerRepo = repoOfSource(landerSource)
     return (
       <StandingRow
         conversation={conversation}
         key={conversation?.id ?? 'ultimate'}
         name={name}
+        subtitle={landerRepo}
         presence={
           state === 'working' || landing ? 'working' : state === 'waits' ? 'waiting' : 'idle'
         }
@@ -325,15 +353,20 @@ function Tree({
   }
   const row = (conversation: ConversationSummary, shown = conversation.id === shownTop?.id) => {
     if (pinned(conversation)) return standingRow(conversation)
-    if (roots.has(conversation.id))
+    if (roots.has(conversation.id)) {
+      const repoLabel = repoByRoot.get(conversation.id)
+      const label =
+        repoLabel ?? (newSession.multiRepo && conversation.id === 1 ? 'Shared memory' : undefined)
       return (
         <MemoryRow
           conversation={conversation}
           key={conversation.id}
+          label={label}
           shown={shown}
           working={working.get(conversation.id)}
         />
       )
+    }
     const recorded = seen[conversation.id]
     const derived = conversationState(
       {
@@ -448,12 +481,24 @@ function Tree({
       />,
       ...subagentLines(child.id, depth + 1),
     ])
-  const flights: Flight[] = openBranches.map((branch) => ({
+  const allFlights: Flight[] = openBranches.map((branch) => ({
     conversation: branch,
     working: working.has(branch.id),
     parked: parked.has(branch.id),
+    repo: newSession.multiRepo ? repoOfConversation(branch) : undefined,
     subagents: subagentLines(branch.id),
   }))
+  const activeRepos = newSession.multiRepo
+    ? [
+        ...new Set(
+          allFlights.map((flight) => flight.repo).filter((name): name is string => !!name),
+        ),
+      ].toSorted()
+    : []
+  const effectiveFilter = repoFilter && activeRepos.includes(repoFilter) ? repoFilter : null
+  const flights = effectiveFilter
+    ? allFlights.filter((flight) => flight.repo === effectiveFilter)
+    : allFlights
 
   return (
     <div className="flex flex-1 flex-col pb-2">
@@ -517,12 +562,20 @@ function Tree({
           </div>
         </DialogContent>
       </Dialog>
+      <NewSessionDialog
+        initialRepo={newSession.initialRepo}
+        multiRepo={newSession.multiRepo}
+        onOpenChange={newSession.setOpen}
+        open={newSession.open}
+        repos={newSession.repos}
+      />
       <Provided input={null} point={ProjectHeader}>
         {(header) => header ?? <ProjectPath />}
       </Provided>
       <nav aria-label="Conversations" className="flex flex-col gap-px">
         <div className="mb-1 border-b border-border/60 pb-1">
           {ultimate ? tree(ultimate) : standingRow(undefined)}
+          <NewSessionButton onClick={() => newSession.openDialog(effectiveFilter ?? undefined)} />
           <Provided input={ultimateId} point={UnderUltimate}>
             {(rows) => rows}
           </Provided>
@@ -556,6 +609,44 @@ function Tree({
         )}
         {/* What watches or runs in the background, from optional extensions; each section brings its own rule. */}
         <Slot name="sidebar.top" />
+        {activeRepos.length > 1 && (
+          <div
+            aria-label="Filter sessions by repository"
+            className="mx-2 mb-1 flex flex-wrap gap-1 px-1 pt-1"
+            role="group"
+          >
+            <button
+              aria-pressed={effectiveFilter === null}
+              className={cn(
+                'cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors',
+                effectiveFilter === null
+                  ? 'bg-brand/15 text-brand'
+                  : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground',
+              )}
+              onClick={() => setRepoFilter(null)}
+              type="button"
+            >
+              All · {allFlights.length}
+            </button>
+            {activeRepos.map((repo) => (
+              <button
+                aria-pressed={effectiveFilter === repo}
+                className={cn(
+                  'max-w-28 cursor-pointer truncate rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors',
+                  effectiveFilter === repo
+                    ? 'bg-brand/15 text-brand'
+                    : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground',
+                )}
+                key={repo}
+                onClick={() => setRepoFilter(effectiveFilter === repo ? null : repo)}
+                title={repo}
+                type="button"
+              >
+                {repo}
+              </button>
+            ))}
+          </div>
+        )}
         <InFlight
           flights={flights}
           now={now}

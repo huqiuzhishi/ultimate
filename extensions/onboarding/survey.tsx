@@ -2,8 +2,8 @@ import { CompassIcon, LoaderCircleIcon } from 'lucide-react'
 import { useState } from 'react'
 import type { ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
-import { api, errorMessage, useConversation, useDocOf, useSystem } from '@/sdk'
-import { column, MemoryDoc, useRoots } from '../lineage/ui.tsx'
+import { api, errorMessage, useAction, useConversation, useDocOf, useSystem } from '@/sdk'
+import { column, MemoryDoc, ReposAction, useRoots } from '../lineage/ui.tsx'
 import { StandingDoc } from '../subagents/ui.tsx'
 import { onboarded } from './onboarded.ts'
 import { StartAction, StartsDoc } from './refs.ts'
@@ -25,10 +25,18 @@ function StartHere({ dock }: { dock?: boolean }) {
   const root = useRoots()?.[0]
   const starts = useDocOf(1, StartsDoc)
   const memories = useDocOf(root ?? 1, MemoryDoc)
+  const repos = useAction(ReposAction, null, { onError: () => {} })
   const project = useSystem()?.project.name
   const [sending, setSending] = useState(false)
   const [error, setError] = useState<string>()
-  if (root === undefined || starts === undefined || memories === undefined) return null
+  if (
+    root === undefined ||
+    starts === undefined ||
+    memories === undefined ||
+    repos.data === undefined ||
+    repos.data.multiRepo
+  )
+    return null
   if (onboarded(starts?.roots[String(root)], memories)) return null
   const begin = async () => {
     setSending(true)

@@ -1,3 +1,4 @@
+import { basename } from 'node:path'
 import type { Context, JsonValue } from '@earendil-works/chord'
 import { awaitWithContext, BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import { Type } from '@earendil-works/pi-ai'
@@ -46,7 +47,16 @@ import { Standing, Started, Subagents } from '../subagents/api.ts'
 
 /** The fields of a message the landed-branch check reads. */
 type MessageRow = { from: unknown; reply: boolean; state: string }
-import { CompactAction, ForgetAction, RecentAction, TallyDoc } from './refs.ts'
+import {
+  CompactAction,
+  ForgetAction,
+  RecentAction,
+  ReposAction,
+  StartSessionAction,
+  TallyDoc,
+} from './refs.ts'
+import { definitionAgent, discoverAgents } from '../../lib/agents.ts'
+import { discoverChildRepos, resolveChildRepo } from '../../lib/repos.ts'
 import {
   applyMemoryOps,
   Memorized,
@@ -100,7 +110,7 @@ export const Tally = defineDoc<TallyState>({
 
 export const docs = [Roots, Branch, Tally, Seen, Memory]
 /** Going back sets a conversation's path aside, and forgetting drops a memory: only the user decides those. */
-export const userActions = ['rewind', 'forget', 'compact']
+export const userActions = ['rewind', 'forget', 'compact', 'startSession']
 
 const ASK_TOKENS = 8192
 
@@ -778,6 +788,7 @@ type PromptInput = {
 export type BranchInput = PromptInput & {
   from: number
   at?: number
+  cwd?: string
   deliver?: false
   by?: number
   receipt?: { taskId: TaskId; callId: string }
@@ -803,15 +814,50 @@ export const BranchReceipts = defineDoc<{ branches: Record<string, number> }>({
   initial: () => ({ branches: {} }),
 })
 
-/** The project checkout's tip, where new branches start, shared or isolated. */
-function head(host: ExtensionHost) {
+/** The checkout's tip, where new branches start, shared or isolated. */
+function head(host: ExtensionHost, cwd = host.projectRoot) {
   return host
     .need(WorkspacesApi)
-    .git(host.projectRoot, 'rev-parse', 'HEAD')
+    .git(cwd, 'rev-parse', 'HEAD')
     .catch(
       // A project without a Git HEAD can start conversations without a commit baseline.
       () => undefined,
     )
+}
+
+/**
+ * Ensure a dedicated root conversation exists for child repository `repo` in multi-repo mode and return its id.
+ * The root holds that repository's tally and repo-specific memory while its branches also inherit #1's shared
+ * orchestrator memory.
+ */
+export async function ensureRepoRoot(
+  host: ExtensionHost,
+  repo: { name: string; path: string },
+  ctx: Context,
+): Promise<number> {
+  return host.harness().commit(async (tx) => {
+    const doc = await tx.doc(Roots, ROOT_CONVERSATION_ID)
+    const existing = doc.repos?.[repo.name] as ConversationId | undefined
+    if (existing !== undefined && (await tx.conversation(existing))) return existing
+    const primaryAgent = await tx.doc(AgentDoc, ROOT_CONVERSATION_ID)
+    const created = await tx.createConversation({ ownership: { kind: 'ownerless' } })
+    await configure(tx, created.id, {
+      cwd: repo.path,
+      ...(primaryAgent.model ? { model: primaryAgent.model } : {}),
+      ...(primaryAgent.thinkingLevel ? { thinkingLevel: primaryAgent.thinkingLevel } : {}),
+    })
+    const entry = await tx.appendEntry(created.id, {
+      kind: 'pi.reset',
+      head: 'self',
+      data: { lineage: { tally: true } },
+    })
+    ;(await tx.doc(Tally, created.id)).since = entry.id
+    ;(await tx.doc(host.metadata, created.id)).title = repo.name
+    if (!doc.roots.includes(created.id)) doc.roots = [...doc.roots, created.id]
+    doc.repos = { ...doc.repos, [repo.name]: created.id }
+    await host.emit(tx, Rooted, { id: created.id, intent: repo.name })
+    return created.id
+  }, ctx)
 }
 
 /** `text` on one line of at most `max` characters, whitespace collapsed. */
@@ -844,7 +890,8 @@ function branchedText(branch: number, from: number, at: number, intent: string, 
 export async function startBranch(host: ExtensionHost, input: BranchInput, ctx: Context) {
   if (!input.prompt.trim()) throw new Error('A branch needs a prompt')
   const from = input.from as ConversationId
-  const main = await head(host)
+  const targetCwd = input.cwd ?? host.projectRoot
+  const main = await head(host, targetCwd)
   const roots = await rootsOf(host, ctx)
   // A first branch needs a stored entry to fork from. An empty root becomes a tally at that entry: its history builds
   // up from branches and landings, while branches start from its memory.
@@ -900,9 +947,10 @@ async function forkBranch(
     const name = Object.keys(index).find((candidate) => index[candidate] === input.by)
     caller = `#${input.by}${name ? ` (@${name})` : ''}`
   }
+  const targetCwd = input.cwd ?? host.projectRoot
   const fork = await tx.forkConversation(from, at, { ownership: { kind: 'ownerless' } })
   await configure(tx, fork.id, {
-    cwd: host.projectRoot,
+    cwd: targetCwd,
     ...(input.model ? { model: input.model } : {}),
     ...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
   })
@@ -910,7 +958,7 @@ async function forkBranch(
   const agent = await tx.doc(AgentDoc, fork.id)
   delete agent.tools
   delete agent.modelTools
-  if (input.isolated) await host.need(WorkspacesApi).create(tx, fork.id, host.projectRoot)
+  if (input.isolated) await host.need(WorkspacesApi).create(tx, fork.id, targetCwd)
   if (main) await seedSeen(tx, fork.id, main, Date.now())
   // The branch knows its tally as far as its context reaches; its own prompt node, appended below, is no news to it.
   if (tally !== undefined) (await tx.doc(Seen, fork.id)).tally = tally
@@ -1104,7 +1152,7 @@ const owned = new Map<ConversationId, boolean>()
 
 /** The lineage section for one conversation; undefined for roots, which never request, and owned conversations. */
 export async function lineageSection(
-  host: Pick<ExtensionHost, 'harness'>,
+  host: Pick<ExtensionHost, 'harness' | 'projectRoot'>,
   id: ConversationId,
   ctx: Context,
 ) {
@@ -1118,9 +1166,34 @@ export async function lineageSection(
   if (id === root) return undefined
   const rooted = root === undefined ? '' : `Root: #${root}.\n`
   const state = (await host.harness().snapshot(Branch, id, ctx))?.branch
-  if (!state) return `${rooted}${ZOOM}`
+  if (!state) {
+    const standing = await host.harness().snapshot(Standing, ROOT_CONVERSATION_ID, ctx)
+    if (standing?.ultimate === id) {
+      const repos = await discoverChildRepos(host.projectRoot)
+      if (repos.length > 0) {
+        const repoRoots =
+          (await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, ctx))?.repos ?? {}
+        const list = repos
+          .map((repo) => {
+            const rootId = repoRoots[repo.name]
+            return `- ${repo.name} (${repo.path})${rootId !== undefined ? ` — root #${rootId}` : ''}`
+          })
+          .join('\n')
+        return [
+          `${rooted}${ZOOM}`,
+          `Multi-repo workspace: \`${host.projectRoot}\` is not a Git repository; it orchestrates these child repositories:`,
+          list,
+          'Rules for this multi-repo workspace:',
+          '- Pass `repo: "<name>"` to `branch` so each branch runs in that repository with its own worktree and per-repo root (created automatically on first branch).',
+          '- Keep one root per repository for repo-specific memory and tally.',
+          `- Root #${ROOT_CONVERSATION_ID} holds shared orchestrator memory (cross-repo decisions, user preferences, workspace conventions); every child-repo branch inherits #${ROOT_CONVERSATION_ID}'s memory alongside its own repo memory. Write shared memories with \`remember { root: ${ROOT_CONVERSATION_ID}, ops }\` (default when \`root\` is omitted) and repo-specific memories with \`remember { root: <repoRootId>, ops }\`.`,
+        ].join('\n')
+      }
+    }
+    return `${rooted}${ZOOM}`
+  }
   if (state.brief)
-    return `Branched from #${state.from} at entry ${state.at} for: ${state.intent}\n${rooted}Your context starts with your project's memory index and recent landings, kept in root #${root}: read a memory in full with \`memory {read: slug}\`, and the full tally (every branch, abstract and landing, with #<conversation>/<entry> breadcrumbs) with codemode \`ultimate.entries(${root})\`.\n${ZOOM}`
+    return `Branched from #${state.from} at entry ${state.at} for: ${state.intent}\n${rooted}Your context starts with your project's memory index and recent landings, kept in root #${root}${root !== ROOT_CONVERSATION_ID ? ` (plus shared orchestrator memory in #${ROOT_CONVERSATION_ID})` : ''}: read a memory in full with \`memory {read: slug}\`, and the full tally (every branch, abstract and landing, with #<conversation>/<entry> breadcrumbs) with codemode \`ultimate.entries(${root})\`.\n${ZOOM}`
   return `Branched from #${state.from} at entry ${state.at} for: ${state.intent}\n${rooted}Your context starts with the tally of your tree, kept in its root: one intent line per branch, the latest abstract of each, and every landing, with #<conversation>/<entry> breadcrumbs to read in full with codemode \`ultimate.entries(id)\`.\n${ZOOM}`
 }
 
@@ -1312,9 +1385,92 @@ export const actions = {
         }
         cursor = page.next
       } while (cursor)
-      return { events, older }
+      const rootCwd = (await tx.doc(AgentDoc, id)).cwd ?? host.projectRoot
+      return { events, older, rootCwd }
     }, context)
-    return withCompare(host.projectRoot, scanned.events, scanned.older)
+    return withCompare(scanned.rootCwd, scanned.events, scanned.older)
+  }),
+  /** `null`: discovered child Git repositories when `projectRoot` is not a Git repository. */
+  repos: implementAction(ReposAction, async (_args, { host }) => {
+    const discovered = await discoverChildRepos(host.projectRoot)
+    const repoRoots =
+      (await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, context))?.repos ?? {}
+    return {
+      multiRepo: discovered.length > 0,
+      repos: discovered.map((repo) => ({
+        ...repo,
+        ...(repoRoots[repo.name] !== undefined ? { root: repoRoots[repo.name] } : {}),
+      })),
+    }
+  }),
+  /** Start a coordinator session directly from the UI (optionally targeting a child repo). User-only. */
+  startSession: implementAction(StartSessionAction, async (args, { host }) => {
+    const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {}
+    const repoArg =
+      typeof input.repo === 'string' && input.repo.trim() ? input.repo.trim() : undefined
+    const promptArg = typeof input.prompt === 'string' ? input.prompt.trim() : ''
+    const titleArg =
+      typeof input.title === 'string' && input.title.trim() ? input.title.trim() : undefined
+    const isolated = typeof input.isolated === 'boolean' ? input.isolated : true
+
+    let root: number
+    let cwd: string
+    let defaultTitle: string
+    let effectiveIsolated = isolated
+    if (repoArg) {
+      const repo = await resolveChildRepo(host.projectRoot, repoArg)
+      root = await ensureRepoRoot(host, repo, context)
+      cwd = repo.path
+      defaultTitle = repo.name
+    } else {
+      const childRepos = await discoverChildRepos(host.projectRoot)
+      const roots = await rootsOf(host, context)
+      root = childRepos.length > 0 ? ROOT_CONVERSATION_ID : (roots[0] ?? ROOT_CONVERSATION_ID)
+      cwd = host.projectRoot
+      defaultTitle =
+        childRepos.length > 0 ? basename(host.projectRoot) || 'New session' : 'New session'
+      if (childRepos.length > 0) effectiveIsolated = false
+    }
+
+    const { definitions } = await discoverAgents(
+      host.ultimateRoot,
+      host.projectRoot,
+      host.userHome,
+      host.modelRuntime,
+    )
+    const coordinator = definitions.find((definition) => definition.name === 'coordinator')
+    if (!coordinator) throw new Error('Missing coordinator definition')
+    const rootAgent = await (await host
+      .harness()
+      .conversation(root as ConversationId, context))!.agent(context)
+    const { model, thinkingLevel, modelTools } = definitionAgent(
+      coordinator,
+      rootAgent,
+      host.modelRuntime,
+    )
+    const hasPrompt = promptArg.length > 0
+    const branch = await startBranch(
+      host,
+      {
+        from: root,
+        cwd,
+        prompt: hasPrompt ? promptArg : (titleArg ?? defaultTitle),
+        ...(titleArg || !hasPrompt ? { title: titleArg ?? defaultTitle } : {}),
+        isolated: effectiveIsolated,
+        ...(hasPrompt ? {} : { deliver: false }),
+        ...(model ? { model } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+      },
+      context,
+    )
+    await host.harness().commit(async (tx) => {
+      await configure(tx, branch.id, {
+        instructions: coordinator.instructions,
+        ...(modelTools && 'add' in modelTools && modelTools.add?.length ? { modelTools } : {}),
+      })
+      ;(await tx.doc(host.metadata, branch.id)).label = 'coordinator'
+    }, context)
+    return { id: branch.id, root }
   }),
   /** `{id, instructions?}`: compact root tally `id`, for the history footer and the palette. */
   compact: implementAction(CompactAction, async (args, { host }) => {
@@ -1375,9 +1531,17 @@ export default function lineageExtension(host: ExtensionHost) {
    * (for a standing agent, in no tree) the project's only root.
    */
   const memoryRoot = async (caller: ConversationId, root: number | undefined, ctx: Context) => {
-    const roots = await rootsOf(host, ctx)
+    const doc = await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, ctx)
+    const roots = (doc?.roots ?? [ROOT_CONVERSATION_ID]) as ConversationId[]
+    const multiRepo = Object.keys(doc?.repos ?? {}).length > 0
     const id =
-      root ?? (await rootOf(host, caller, ctx)) ?? (roots.length === 1 ? roots[0] : undefined)
+      root ??
+      (await rootOf(host, caller, ctx)) ??
+      (roots.length === 1
+        ? roots[0]
+        : multiRepo && roots.includes(ROOT_CONVERSATION_ID)
+          ? ROOT_CONVERSATION_ID
+          : undefined)
     if (id === undefined)
       throw new Error(
         roots.length === 0
@@ -1388,14 +1552,22 @@ export default function lineageExtension(host: ExtensionHost) {
     return id
   }
   /**
-   * The memory brief @ultimate's compaction summary ends with: of its tree's root, else of the only listed root, as
-   * `branch` defaults. Undefined for anyone else and while that root has no memories.
+   * The memory brief @ultimate's compaction summary ends with: of its tree's root, else of the only listed root
+   * (or the shared orchestrator root #1 in multi-repo mode). Undefined for anyone else and while that root has no memories.
    */
   const standingBrief = async (id: ConversationId, ctx: Context) => {
     const standing = await host.harness().snapshot(Standing, ROOT_CONVERSATION_ID, ctx)
     if (standing?.ultimate !== id) return undefined
-    const roots = await rootsOf(host, ctx)
-    const root = (await rootOf(host, id, ctx)) ?? (roots.length === 1 ? roots[0] : undefined)
+    const doc = await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, ctx)
+    const roots = (doc?.roots ?? [ROOT_CONVERSATION_ID]) as ConversationId[]
+    const multiRepo = Object.keys(doc?.repos ?? {}).length > 0
+    const root =
+      (await rootOf(host, id, ctx)) ??
+      (roots.length === 1
+        ? roots[0]
+        : multiRepo && roots.includes(ROOT_CONVERSATION_ID)
+          ? ROOT_CONVERSATION_ID
+          : undefined)
     if (root === undefined) return undefined
     return host.harness().commit((tx) => memoryBrief(tx, root), ctx)
   }
@@ -1403,16 +1575,28 @@ export default function lineageExtension(host: ExtensionHost) {
   host.need(WorkspacesApi)
   host.implement(LineageApi, {
     branch: (input, ctx) => startBranch(host, input, ctx),
+    ensureRepoRoot: (repo, ctx) => ensureRepoRoot(host, repo, ctx),
     rootOf: (id, ctx) => rootOf(host, id, ctx),
     leaveNote: (to, text, source) => leaveNote(host, to, text, source),
     remember: (root, ops, ctx, now) =>
       host.harness().commit((tx) => applyMemoryOps(tx, root, ops, now), ctx),
     memoriesOf: async (id, ctx) => {
-      const roots = await rootsOf(host, ctx)
-      const root = (await rootOf(host, id, ctx)) ?? (roots.length === 1 ? roots[0] : undefined)
+      const doc = await host.harness().snapshot(Roots, ROOT_CONVERSATION_ID, ctx)
+      const roots = (doc?.roots ?? [ROOT_CONVERSATION_ID]) as ConversationId[]
+      const multiRepo = Object.keys(doc?.repos ?? {}).length > 0
+      const root =
+        (await rootOf(host, id, ctx)) ??
+        (roots.length === 1
+          ? roots[0]
+          : multiRepo && roots.includes(ROOT_CONVERSATION_ID)
+            ? ROOT_CONVERSATION_ID
+            : undefined)
       if (root === undefined) return undefined
-      const doc = await host.harness().snapshot(Memory, root, ctx)
-      return { root, memories: doc?.memories ?? {} }
+      const own = (await host.harness().snapshot(Memory, root, ctx))?.memories ?? {}
+      if (root === ROOT_CONVERSATION_ID) return { root, memories: own }
+      const shared =
+        (await host.harness().snapshot(Memory, ROOT_CONVERSATION_ID, ctx))?.memories ?? {}
+      return { root, memories: { ...shared, ...own } }
     },
   })
   // What summaries need to know of a conversation's tree, through conversations' extension point.
@@ -1695,22 +1879,32 @@ export default function lineageExtension(host: ExtensionHost) {
           const { memories } = (await host
             .harness()
             .snapshot(Memory, id as ConversationId, ctx)) ?? { memories: {} }
+          const shared =
+            root === undefined && id !== ROOT_CONVERSATION_ID
+              ? ((await host.harness().snapshot(Memory, ROOT_CONVERSATION_ID, ctx))?.memories ?? {})
+              : {}
           if (read !== undefined) {
-            const item = Object.hasOwn(memories, read) ? memories[read] : undefined
+            const item = Object.hasOwn(memories, read)
+              ? memories[read]
+              : Object.hasOwn(shared, read)
+                ? shared[read]
+                : undefined
             if (!item) throw new Error(`#${id} has no memory ${read}`)
             return { output: [{ type: 'text', text: memoryText(read, item) }] }
           }
           const index = memoryIndex(memories)
-          return {
-            output: [
-              {
-                type: 'text',
-                text: index.length
-                  ? `#${id}'s memory (${index.length}):\n${index.join('\n')}`
-                  : `#${id} has no memories yet.`,
-              },
-            ],
-          }
+          const sharedIndex = memoryIndex(shared)
+          const sections: string[] = []
+          if (sharedIndex.length)
+            sections.push(
+              `#${ROOT_CONVERSATION_ID}'s shared orchestrator memory (${sharedIndex.length}):\n${sharedIndex.join('\n')}`,
+            )
+          sections.push(
+            index.length
+              ? `#${id}'s memory (${index.length}):\n${index.join('\n')}`
+              : `#${id} has no memories yet.`,
+          )
+          return { output: [{ type: 'text', text: sections.join('\n\n') }] }
         },
       }),
       defineTool({

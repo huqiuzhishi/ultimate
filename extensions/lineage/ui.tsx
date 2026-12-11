@@ -11,11 +11,13 @@ export {
   CompactAction,
   MemoryDoc,
   RecentAction,
+  ReposAction,
   Rooted,
   RootsDoc,
+  StartSessionAction,
   TallyDoc,
 } from './refs.ts'
-export type { MemoryItem } from './refs.ts'
+export type { MemoryItem, RepoInfo } from './refs.ts'
 
 /** The id of lineage's Memory panel: every root's project memory, grouped by kind. */
 export const MEMORY_PANEL = 'memory'
@@ -45,6 +47,11 @@ const keeper = 1
 /** The project's roots, live in every client; undefined until the stream delivers them. */
 export function useRoots() {
   return useDocOf(keeper, RootsDoc)?.roots
+}
+
+/** Child repo name → root conversation id in multi-repo mode. */
+export function useRepoRoots() {
+  return useDocOf(keeper, RootsDoc)?.repos
 }
 
 /** The roots as last streamed, for synchronous readers such as a command's `when`; a mounted `useRoots` keeps them. */
